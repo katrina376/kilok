@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>GPS Tracker Pro</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#007bff">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    :root {
+      --primary: #007bff;
+      --danger: #dc3545;
+      --success: #28a745;
+      --gray: #6c757d;
+      --dark: #333;
+    }
+
+    body {
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: #f4f4f4;
+    }
+
+    #map {
+      flex: 1;
+      width: 100%;
+    }
+
+    /* Stats Dashboard Overlay */
+    .stats-overlay {
+      position: absolute;
+      top: 15px;
+      right: 15px;
+      background: rgba(255, 255, 255, 0.9);
+      padding: 12px;
+      border-radius: 12px;
+      box-shadow: 0 4px 15px rgba(0, 0, 0, 0.15);
+      z-index: 1000;
+      font-family: 'Courier New', Courier, monospace;
+      min-width: 120px;
+      pointer-events: none;
+      border: 1px solid rgba(0, 0, 0, 0.05);
+    }
+
+    .stats-item {
+      margin-bottom: 5px;
+      font-size: 0.85rem;
+      color: var(--dark);
+    }
+
+    .stats-val {
+      font-weight: bold;
+      color: var(--primary);
+      font-size: 1.1rem;
+    }
+
+    /* Controls Area */
+    .controls {
+      padding: 20px;
+      background: white;
+      box-shadow: 0 -2px 15px rgba(0, 0, 0, 0.1);
+      z-index: 1000;
+      border-top-left-radius: 20px;
+      border-top-right-radius: 20px;
+    }
+
+    .btn-group {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    button {
+      padding: 14px;
+      font-size: 1rem;
+      cursor: pointer;
+      border-radius: 10px;
+      border: none;
+      color: white;
+      font-weight: bold;
+      transition: transform 0.1s, opacity 0.2s;
+    }
+
+    button:active {
+      transform: scale(0.97);
+    }
+
+    #startBtn {
+      background: var(--primary);
+    }
+
+    #stopBtn {
+      background: var(--danger);
+    }
+
+    #exportBtn {
+      background: var(--success);
+    }
+
+    #clearBtn {
+      background: var(--gray);
+    }
+
+    button:disabled {
+      background: #ccc !important;
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    #status {
+      font-size: 0.8rem;
+      color: #888;
+      text-align: center;
+      margin-top: 8px;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div id="map"></div>
+
+  <div class="stats-overlay">
+    <div class="stats-item">Distance: <br><span id="totalDist" class="stats-val">0.00</span> km</div>
+    <div class="stats-item">Duration: <br><span id="totalTime" class="stats-val">00:00:00</span></div>
+  </div>
+
+  <div class="controls">
+    <div class="btn-group">
+      <button id="startBtn">Start Tracking</button>
+      <button id="stopBtn" disabled>Stop</button>
+      <button id="exportBtn">Export GPX</button>
+      <button id="clearBtn">Clear Track</button>
+    </div>
+    <div id="status">Ready to record</div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    let map, pathLine, currentMarker, watchId, wakeLock = null;
+    let timerInterval = null;
+    let startTime = null;
+    let coordsHistory = JSON.parse(localStorage.getItem('gps_track_v2') || "[]");
+
+    // 1. Initialize Map
+    function initMap() {
+      map = L.map('map', { zoomControl: false }).setView([0, 0], 2);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '© OpenStreetMap'
+      }).addTo(map);
+
+      pathLine = L.polyline([], { color: '#007bff', weight: 6, opacity: 0.85 }).addTo(map);
+
+      if (coordsHistory.length > 0) {
+        const latlngs = coordsHistory.map(p => [p.lat, p.lng]);
+        pathLine.setLatLngs(latlngs);
+        map.fitBounds(pathLine.getBounds());
+        updateStats(); // Calculate stats for loaded data
+      }
+    }
+
+    // 2. Math & Utility Functions
+    function getDistance(lat1, lon1, lat2, lon2) {
+      const R = 6371;
+      const dLat = (lat2 - lat1) * Math.PI / 180;
+      const dLon = (lon2 - lon1) * Math.PI / 180;
+      const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+        Math.sin(dLon / 2) * Math.sin(dLon / 2);
+      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function updateStats() {
+      // Calculate Distance
+      let totalD = 0;
+      for (let i = 0; i < coordsHistory.length - 1; i++) {
+        totalD += getDistance(
+          coordsHistory[i].lat, coordsHistory[i].lng,
+          coordsHistory[i + 1].lat, coordsHistory[i + 1].lng
+        );
+      }
+      document.getElementById('totalDist').innerText = totalD.toFixed(2);
+
+      // Calculate Time
+      if (startTime) {
+        const diff = Math.floor((new Date() - startTime) / 1000);
+        const h = String(Math.floor(diff / 3600)).padStart(2, '0');
+        const m = String(Math.floor((diff % 3600) / 60)).padStart(2, '0');
+        const s = String(diff % 60).padStart(2, '0');
+        document.getElementById('totalTime').innerText = `${h}:${m}:${s}`;
+      }
+    }
+
+    async function toggleWakeLock(enable) {
+      if ('wakeLock' in navigator) {
+        try {
+          if (enable && !wakeLock) wakeLock = await navigator.wakeLock.request('screen');
+          else if (!enable && wakeLock) { await wakeLock.release(); wakeLock = null; }
+        } catch (err) { console.error(err); }
+      }
+    }
+
+    // 3. Tracking Logic
+    function startTracking() {
+      if (!navigator.geolocation) return alert("GPS not supported");
+
+      toggleWakeLock(true);
+      startTime = new Date();
+      timerInterval = setInterval(updateStats, 1000);
+
+      document.getElementById('startBtn').disabled = true;
+      document.getElementById('stopBtn').disabled = false;
+      document.getElementById('status').innerText = "Acquiring GPS...";
+
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const { latitude: lat, longitude: lng } = pos.coords;
+          const data = { lat, lng, time: new Date(pos.timestamp).toISOString() };
+
+          coordsHistory.push(data);
+          localStorage.setItem('gps_track_v2', JSON.stringify(coordsHistory));
+
+          const latlngs = coordsHistory.map(p => [p.lat, p.lng]);
+          pathLine.setLatLngs(latlngs);
+
+          if (!currentMarker) {
+            currentMarker = L.circleMarker([lat, lng], { radius: 8, fillColor: "#007bff", color: "#fff", weight: 3, fillOpacity: 1 }).addTo(map);
+            map.setView([lat, lng], 17);
+          } else {
+            currentMarker.setLatLng([lat, lng]);
+            map.panTo([lat, lng]);
+          }
+          document.getElementById('status').innerText = `Lat: ${lat.toFixed(5)}, Lng: ${lng.toFixed(5)}`;
+        },
+        (err) => { document.getElementById('status').innerText = `Error: ${err.message}`; },
+        { enableHighAccuracy: true, timeout: 5000, maximumAge: 0 }
+      );
+    }
+
+    // 4. Export Logic
+    function exportGPX() {
+      if (coordsHistory.length === 0) return alert("No data to export");
+      let gpx = `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1" creator="TrackerPro" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>`;
+      coordsHistory.forEach(pt => {
+        gpx += `<trkpt lat="${pt.lat}" lon="${pt.lng}"><time>${pt.time}</time></trkpt>`;
+      });
+      gpx += `</trkseg></trk></gpx>`;
+      const blob = new Blob([gpx], { type: 'application/gpx+xml' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `track_${new Date().getTime()}.gpx`;
+      a.click();
+    }
+
+    // Event Handlers
+    document.getElementById('startBtn').onclick = startTracking;
+    document.getElementById('stopBtn').onclick = () => {
+      navigator.geolocation.clearWatch(watchId);
+      clearInterval(timerInterval);
+      toggleWakeLock(false);
+      document.getElementById('startBtn').disabled = false;
+      document.getElementById('stopBtn').disabled = true;
+      document.getElementById('status').innerText = "Tracking stopped";
+    };
+    document.getElementById('exportBtn').onclick = exportGPX;
+    document.getElementById('clearBtn').onclick = () => {
+      if (confirm("Delete all data?")) {
+        coordsHistory = [];
+        localStorage.removeItem('gps_track_v2');
+        pathLine.setLatLngs([]);
+        if (currentMarker) { map.removeLayer(currentMarker); currentMarker = null; }
+        document.getElementById('totalDist').innerText = "0.00";
+        document.getElementById('totalTime').innerText = "00:00:00";
+        document.getElementById('status').innerText = "Cleared";
+      }
+    };
+
+    initMap();
+
+    // PWA Registration
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('sw.js').catch(err => console.log("SW failed", err));
+      });
+    }
+  </script>
+</body>
+
+</html>
